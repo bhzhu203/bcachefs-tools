@@ -34,7 +34,18 @@ src=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)	# bcachefs-tools root
 dst=$ktree/fs/bcachefs
 echo "install-to-kernel: copying fs/ -> $dst"
 rm -rf "$dst"
-cp -a "$src/fs" "$dst"
+mkdir -p "$dst"
+# The module builds ../os/linux_kernel and reads ../os/*.rs: stage those as
+# fs/os, the layout kbuild sees from fs/bcachefs. A userspace build's object
+# files and .*.cmd files must not travel: kbuild trusts their timestamps.
+tar -C "$src/fs" --exclude='*.o' --exclude='*.d' --exclude='*.rmeta' \
+	--exclude='*.so' --exclude='.*.cmd' --exclude='./codegen' -cf - . |
+	tar -C "$dst" --no-same-owner -xf -
+echo "install-to-kernel: copying os/ -> $ktree/fs/os"
+rm -rf "$ktree/fs/os"
+mkdir -p "$ktree/fs/os"
+cp -a "$src/os/linux_kernel" "$ktree/fs/os/linux_kernel"
+cp -a "$src"/os/*.rs "$ktree/fs/os/"
 
 # The kernel tree isn't a git repo, so the copied Makefile's `git describe`
 # fails and the module would print "loading (git: unknown)". Snapshot this
