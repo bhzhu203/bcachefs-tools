@@ -156,7 +156,20 @@ impl InodeInfo {
         }
         v.truncate_pages_final();
 
-        self.ei_writeback_timer.cancel_sync();
+        /*
+         * The writeback work's trailing iput() can drop the last reference to
+         * @self, evicting it from within the work itself: waiting for the
+         * work here would then be waiting on ourselves. The work is
+         * terminating and won't touch @self again, and the workqueue doesn't
+         * touch a work item after its callback has returned, so it's safe for
+         * @self - which the work is embedded in - to be freed here.
+         */
+        unsafe {
+            let timer = self.ei_writeback_timer.as_ptr();
+            if !core::ptr::eq(c::current_work(), &raw const (*timer).work) {
+                self.ei_writeback_timer.cancel_sync();
+            }
+        }
 
         v.clear();
 
