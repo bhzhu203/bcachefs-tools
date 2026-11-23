@@ -52,7 +52,7 @@
 //! outside it, with its own lock.
 
 use crate::alloc::buckets::DiskReservation;
-use crate::btree::bkey::{pos, spos, BkeyI, BkeySC, Typed, POS_MIN};
+use crate::btree::bkey::{pos, BkeyI, BkeySC, Typed, POS_MIN};
 use crate::btree::bkey::prelude::*;
 use crate::btree::iter::{
     commit_do, is_restart, lockrestart_do, BtreeIter, BtreeIterFlags, BtreeTrans, CommitFlags,
@@ -1224,12 +1224,11 @@ fn delete_dead_snapshot_keys_v2(trans: &BtreeTrans<'_>, run: &Run<'_>) -> Result
     let mut iter = BtreeIter::new(trans, c::btree_id::inodes, POS_MIN,
                                   BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS);
 
-    // First, delete extents/dirents/xattrs and damage keys
+    // First, delete extents/dirents/xattrs
     //
     // If an extent/dirent/xattr is present in a given snapshot ID an inode
-    // must also be present in that same snapshot ID (and a damage key has an
-    // inode at its exact position - enforced by check_damage), so we can use
-    // this to greatly accelerate scanning:
+    // must also be present in that same snapshot ID, so we can use this to
+    // greatly accelerate scanning:
     loop {
         let p = lockrestart_do(trans, |t| {
             let p = iter.peek(t)?.map(|k| k.k.p);
@@ -1247,14 +1246,25 @@ fn delete_dead_snapshot_keys_v2(trans: &BtreeTrans<'_>, run: &Run<'_>) -> Result
             delete_dead_snapshot_keys_range(trans, &res, c::btree_id::extents, start, end, run)?;
             delete_dead_snapshot_keys_range(trans, &res, c::btree_id::dirents, start, end, run)?;
             delete_dead_snapshot_keys_range(trans, &res, c::btree_id::xattrs, start, end, run)?;
-            delete_dead_snapshot_keys_range(trans, &res, c::btree_id::damage,
-                                            pos(0, p.offset), spos(0, p.offset, u32::MAX), run)?;
 
             iter.set_pos(pos(0, p.offset + 1));
         } else {
             iter.advance();
         }
     }
+
+    /*
+     * Damage keys can't be found through that index: a read error records
+     * damage at the snapshot the read was through, and a file inherited from
+     * an ancestor has no inode key at that exact position - check_damage (a
+     * fsck pass, so not on every mount) calls such a key an orphan, and the
+     * inode-indexed scan above never visits it. Walk the damage btree itself:
+     * only damaged inode versions have a key, so this is small even when the
+     * deletion is not, and it keeps these keys from tripping the accounting
+     * check below and forcing the v1 rescan.
+     */
+    delete_dead_snapshot_keys_batched(trans, c::btree_id::damage, POS_MIN, crate::SPOS_MAX,
+                                      &res, run)?;
 
     // The scan above located keys through the inodes btree, so deleting
     // inode keys destroys the index it used: anything left in the other
