@@ -60,6 +60,10 @@ pub(crate) fn bcachefs_exit(m: &ModuleExit) {
 /// Failed, bcachefs_exit() undoes it.
 #[cfg_attr(kernel, unsafe(link_section = ".init.text"))]
 pub(crate) fn bcachefs_init(m: &ThisModule) -> Result<(), BchError> {
+    #[cfg(kernel)]
+    kernel::pr_info!("bcachefs: loading (git: {})\n",
+                     option_env!("BCACHEFS_GIT_VERSION").unwrap_or("unknown"));
+
     #[cfg(CONFIG_BCACHEFS_DEBUG)]
     crate::btree::bkey::pack_test();
 

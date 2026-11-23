@@ -52,6 +52,14 @@ subdir-ccflags-y += -Wno-error=frame-larger-than=
 # "note: xyz changed in GCC X.X"
 subdir-ccflags-y += $(call cc-disable-warning, psabi)
 
+# Embed the git describe output into the module so dmesg shows exactly which
+# source built it. Format: tag-distance-gcommit-dirty. Falls back to
+# .bcachefs-git-version (written by scripts/install-to-kernel.sh when copying
+# into a kernel tree, which isn't a git repo), then "unknown". Rust reads it
+# with option_env!().
+bcachefs-git-version := $(shell git -C $(src) describe --always --dirty 2>/dev/null || cat $(src)/.bcachefs-git-version 2>/dev/null || echo unknown)
+export BCACHEFS_GIT_VERSION := $(bcachefs-git-version)
+
 obj-$(CONFIG_BCACHEFS_FS)	+= bcachefs.o
 
 bcachefs-y		:=			\
