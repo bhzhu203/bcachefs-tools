@@ -549,27 +549,6 @@ int bch2_move_ratelimit(struct moving_context *ctxt)
 		atomic_read(&ctxt->write_ios) < c->opts.move_ios_in_flight &&
 		atomic_read(&ctxt->read_ios) < c->opts.move_ios_in_flight);
 
-	/*
-	 * On HDD, pause when btree writes are backed up: our reads compete
-	 * with btree writes on the device (mq-deadline dispatches reads before
-	 * writes regardless of ioprio), and can delay journal pin freeing.
-	 * Use limit/2 (not lower) so reconcile still makes progress during
-	 * normal foreground IO bursts.
-	 *
-	 * The condition only clears when the in-flight btree writes complete,
-	 * and completing one takes a write lock on its parent - which this
-	 * transaction may still be holding a read lock on (alloc and freespace
-	 * roots, traversed above): waiting with locks held deadlocks against
-	 * btree_node_write_work. Callers begin a new transaction right after.
-	 */
-	if (!bitmap_empty(c->devs_rotational.d, BCH_SB_MEMBERS_MAX)) {
-		bch2_trans_unlock_long(ctxt->trans);
-		closure_wait_event(&c->btree.cache.nr_in_flight_wait,
-			(is_kthread && kthread_should_stop()) ||
-			atomic_long_read(&c->btree.cache.nr_in_flight_inner) <
-			BTREE_WRITE_IO_LIMIT(c) / 2);
-	}
-
 	return 0;
 }
 
