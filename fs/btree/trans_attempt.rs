@@ -230,6 +230,14 @@ impl<'f> BtreeTrans<'f> {
         TransAttempt::new(self, self.begin_raw(&mut self.paths(), AttemptKey(())))
     }
 
+    /// begin(), for a caller outside the btree code that drives attempts
+    /// across keys itself - snapshot deletion's commit batching. The caller
+    /// owns the discipline: nothing of an attempt is used after its commit
+    /// or restart; a new attempt is begun, and the last one dropped.
+    pub(crate) fn begin_attempt(&self) -> TransAttempt<'_, 'f> {
+        self.begin()
+    }
+
     /// begin(), for the write buffer flush, which keeps an attempt across keys
     /// while it holds a leaf write locked, and begins again only once it's let
     /// go: its key is its own.

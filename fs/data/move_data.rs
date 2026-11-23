@@ -195,6 +195,15 @@ impl Mover<'_, '_> {
         }
 
         let fs = t.fs();
+
+        /*
+         * Extents owned by a snapshot being deleted are about to be freed or
+         * migrated: moving them just churns metadata for doomed data.
+         */
+        if crate::snapshots::delete::snapshot_is_deleted(fs, k.k.p.snapshot) {
+            return Ok(());
+        }
+
         let opts = get_io_opts(t, s.as_deref_mut(), k)?;
         update_reconcile_opts(t, s, &opts, iter, level, k, c::SetNeedsReconcileCtx::SET_NEEDS_RECONCILE_other)?;
         t.commit_lazy(Some(&DiskReservation::new(fs)), CommitFlags::NO_ENOSPC)?;

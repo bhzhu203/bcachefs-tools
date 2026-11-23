@@ -52,11 +52,11 @@
 //! outside it, with its own lock.
 
 use crate::alloc::capacity::DiskReservation;
-use crate::btree::bkey::{pos, spos, BkeyI, BkeySC, Typed, POS_MIN};
+use crate::btree::bkey::{pos, BkeyI, BkeySC, Typed, POS_MIN};
 use crate::btree::bkey::prelude::*;
 use crate::btree::iter::{
-    commit_do, lockrestart_do, BtreeIter, BtreeIterFlags, CommitFlags, TransAttempt,
-    TransBkey, UpdateTriggerFlags,
+    commit_do, is_restart, lockrestart_do, BtreeIter, BtreeIterFlags, CommitFlags, CommitOpts,
+    TransAttempt, TransBkey, UpdateTriggerFlags, Watermark,
 };
 use crate::btree::trans::TransGuard;
 use crate::c;
@@ -66,18 +66,22 @@ use crate::fs::Fs;
 use crate::init::damage;
 use crate::init::error::id;
 use crate::init::passes;
-use crate::locking::{Locked, RwSem};
+use crate::locking::{Locked, RwSem, SpinLockIrq};
 use crate::new_lock;
 use crate::snapshots::check_snapshots;
 use crate::snapshots::snapshot;
 use crate::util::alloc::KVVec;
 use crate::data_structures::eytzinger::Eytzinger1;
+use crate::os::kernel::{local_clock, nsecs_to_jiffies, NSEC_PER_SEC};
+use crate::os::kthread::Kthread;
 use crate::util::log::{self, LogLevel, LogMsg};
+use crate::util::sleep::{sleep_until, Sleep};
 use crate::util::Printbuf;
 use crate::{bch_err, bch_err_msg, bch_notice, bch_verbose, fs_inconsistent, fsck_err, prt,
             trans_inconsistent};
+use core::ffi::c_ulong;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use pin_init::{pin_data, pin_init, PinInit};
 use crate::format::{Bpos, Btree, BkeyType, MetadataVersion};
 
@@ -95,7 +99,31 @@ crate::module_param! {
     perm = 0o644, desc = "Cancel snapshot deletion before the inode keys are deleted";
 }
 
+crate::module_param! {
+    /// Staging watermark for snapshot deletion commit batches, as a divisor
+    /// of the transaction bump allocator (BTREE_TRANS_MEM_MAX): larger
+    /// divisor = smaller, safer batches. A per-fs learned value overrides it
+    /// once a commit has overflowed the allocator.
+    pub(crate) static snapshot_delete_mem_div: u32 = 16;
+    perm = 0o644, desc = "Snapshot deletion commit batch staging watermark, as a divisor of the 64K transaction bump allocator: 4 8 16 32 (default 16)";
+}
+
+crate::module_param! {
+    /// A/B toggle for the v2 snapshot deletion scan: 0 forces the v1 per-key
+    /// path. The on-disk incompat feature still forces v1 on filesystems that
+    /// predate v2; the parameter is read first, so turning it off never
+    /// requests the feature.
+    pub(crate) static snapshot_delete_v2: bool = true;
+    perm = 0o644, desc = "Use the v2 snapshot deletion scan (default on; 0 forces the v1 path)";
+}
+
 // ── State ────────────────────────────────────────────────────────────────
+
+/// Pacing for small deletions, in keys migrated per second.
+const SNAPSHOT_DELETE_RATELIMIT_KEYS_PER_SEC: u32 = 50 * 1000;
+/// The backlog below which pacing applies: at or above it, deletion is
+/// falling behind and must run unthrottled.
+const SNAPSHOT_DELETE_BACKLOG_THRESHOLD: usize = 4;
 
 /// An interior node being deleted, and the live child its keys migrate to -
 /// or, in Run::dying, a leaf, with live_child 0.
@@ -129,17 +157,31 @@ pub(crate) struct SnapshotDelete {
     /// locks held: lockdep sees the cycle.
     #[pin]
     nodes:    Locked<RwSem, Option<DeleteNodes>>,
+    /// Paces per-key migration when the deletion backlog is small.
+    #[pin]
+    key_rate: Locked<SpinLockIrq, c::bch_ratelimit>,
     /// Which sweep the progress describes: 1 or 2.
-    version:  AtomicU32,
-    progress: c::progress_indicator,
+    version:           AtomicU32,
+    /// A deletion pass is in progress: copygc paces itself down while this
+    /// is set - widened fragmentation allowance, storm backoff.
+    pub(crate) running: AtomicBool,
+    progress:          c::progress_indicator,
+    /// Commit-batch staging watermark for key migration, learned: halves on
+    /// transaction memory exhaustion and persists across ranges. 0 = use the
+    /// module parameter's default; stored clamped >= 1 so 0 stays reserved
+    /// for "unset".
+    key_mem_watermark: AtomicU32,
 }
 
 impl SnapshotDelete {
     pub(crate) fn init() -> impl PinInit<Self> {
         pin_init!(Self {
             nodes    <- new_lock!(None),
+            key_rate <- new_lock!(Default::default()),
             version:  AtomicU32::new(0),
+            running:  AtomicBool::new(false),
             progress: ::pin_init::Zeroable::zeroed(),
+            key_mem_watermark: AtomicU32::new(0),
         })
     }
 
@@ -566,8 +608,9 @@ fn node_delete(t: &TransAttempt<'_, '_>, id: u32) -> Result<(), BchError> {
         }
     }
 
-    if fs.request_incompat_feature(
-            MetadataVersion::snapshot_deletion_v2).is_ok() {
+    if snapshot_delete_v2.get() &&
+       fs.request_incompat_feature(
+           MetadataVersion::snapshot_deletion_v2).is_ok() {
         // Retain parent/child pointers; don't destroy information if we have
         // to repair:
         let v = s.v_mut();
@@ -810,11 +853,16 @@ fn snapshot_id_dying<'r>(run: &Run<'r>, id: u32) -> Option<&'r InteriorDelete> {
 /// already have its own key at that position. With no live descendant (a
 /// leaf) the key is just deleted.
 ///
+/// @dst_iter: optional reusable iterator for the migration target, which the
+/// caller keeps alive across calls and which is repositioned here. When None
+/// a local iterator is created (fsck, and the v1 per-key path).
+///
 /// Shared by the deletion pass (process_key()) and the fsck repair
 /// (check_key_has_snapshot()).
 pub fn delete_dead_key<'a, 't>(
     t:          &TransAttempt<'a, 't>,
     iter:       &BtreeIter<'a>,
+    dst_iter:   Option<&mut BtreeIter<'a>>,
     k:          BkeySC<'_>,
     live_child: u32,
 ) -> Result<(), BchError> {
@@ -826,8 +874,18 @@ pub fn delete_dead_key<'a, 't>(
         let btree = iter.btree();
         let dst = Bpos { snapshot: live_child, ..k.k.p };
 
-        let mut dst_iter = BtreeIter::new(t, btree, dst,
-                                          BtreeIterFlags::ALL_SNAPSHOTS | BtreeIterFlags::INTENT);
+        let mut local_dst;
+        let dst_iter = match dst_iter {
+            Some(dst_iter) => {
+                dst_iter.set_pos(dst);
+                dst_iter
+            }
+            None => {
+                local_dst = BtreeIter::new(t, btree, dst,
+                                           BtreeIterFlags::ALL_SNAPSHOTS | BtreeIterFlags::INTENT);
+                &mut local_dst
+            }
+        };
         let damage = BkeyType::damage;
 
         match dst_iter.peek_slot(t)? {
@@ -837,13 +895,13 @@ pub fn delete_dead_key<'a, 't>(
                 // hold counts recorded after the descendant's key was created,
                 // so "descendant overwrote it" never applies:
                 let new = damage::keys_merge(t, dst, dst_k, k)?;
-                t.update(&dst_iter, &new, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE)?;
+                t.update(&*dst_iter, &new, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE)?;
             }
             Some(dst_k) if !dst_k.k.key_type().is_deleted() => {}
             _ => {
                 let mut new = t.bkey_make_mut_noupdate(k)?;
                 new.k_mut().p = dst;
-                t.update(&dst_iter, &new, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE)?;
+                t.update(&*dst_iter, &new, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE)?;
             }
         }
     }
@@ -851,21 +909,108 @@ pub fn delete_dead_key<'a, 't>(
     t.delete_at(iter, UpdateTriggerFlags::INTERNAL_SNAPSHOT_NODE)
 }
 
-fn process_key<'a>(t: &TransAttempt<'a, '_>, iter: &BtreeIter<'a>, k: BkeySC<'_>, run: &Run<'_>)
-    -> Result<(), BchError>
+fn time_after64(a: u64, b: u64) -> bool {
+    (a.wrapping_sub(b) as i64) > 0
+}
+
+/// As C's bch2_ratelimit_delay(): how long to wait, in jiffies, until @d is
+/// due for more work.
+fn ratelimit_delay(d: &c::bch_ratelimit) -> u64 {
+    let now = local_clock();
+    if time_after64(d.next, now) {
+        nsecs_to_jiffies(d.next - now)
+    } else {
+        0
+    }
+}
+
+/// As C's bch2_ratelimit_increment(): charge @done units against @d, keeping
+/// its next-work time within a second either way of now.
+fn ratelimit_increment(d: &mut c::bch_ratelimit, done: u64) {
+    let now = local_clock();
+
+    d.next = d.next.wrapping_add(done * NSEC_PER_SEC / d.rate as u64);
+
+    if time_after64(d.next, now + NSEC_PER_SEC) {
+        d.next = now + NSEC_PER_SEC;
+    }
+
+    if time_after64(now.wrapping_sub(NSEC_PER_SEC * 2), d.next) {
+        d.next = now - NSEC_PER_SEC * 2;
+    }
+}
+
+/// Pacing for small deletions: when the backlog of dying snapshot nodes is
+/// small (steady state - snapshots deleted at roughly the rate they're
+/// created), cap the migration key rate so one snapshot deletion doesn't
+/// monopolize the journal and btree io. When the backlog grows (deletion
+/// falling behind), go unthrottled to catch up - pacing there would just make
+/// the backlog grow forever.
+fn snapshot_delete_ratelimit(fs: &Fs, run: &Run<'_>) {
+    let d = &fs.snapshots.delete;
+
+    if run.nodes.delete_leaves.len() + run.nodes.delete_interior.len() >=
+       SNAPSHOT_DELETE_BACKLOG_THRESHOLD {
+        return;
+    }
+
+    // Don't sleep before mount is complete - it blocks mount.bcachefs:
+    if !fs.flags.get(c::FsFlag::started) {
+        return;
+    }
+
+    let mut rate = d.key_rate.lock();
+    if rate.rate == 0 {
+        return;
+    }
+
+    ratelimit_increment(&mut rate, 1);
+    let delay = ratelimit_delay(&rate);
+    drop(rate);
+
+    if delay != 0 {
+        let _ = sleep_until(Sleep::INTERRUPTIBLE.freezable().timeout(delay as c_ulong),
+                            || None::<()>);
+        Kthread::try_to_freeze();
+    }
+}
+
+/// Commits of the deletion scan: above the normal watermark, so the dirty-ratio
+/// commit throttle exempts them. Deletion is the one workload that must dirty
+/// the btree cache faster than it drains - throttled behind its own dirty
+/// nodes it converges on the drain rate, and a multi-million-key deletion
+/// never finishes. The in-flight write limit still bounds it.
+fn deletion_commit_opts() -> CommitOpts {
+    CommitOpts::new()
+        .watermark(Watermark::btree)
+        .flags(CommitFlags::NO_ENOSPC)
+}
+
+fn process_key<'a>(
+    t:        &TransAttempt<'a, '_>,
+    iter:     &BtreeIter<'a>,
+    dst_iter: Option<&mut BtreeIter<'a>>,
+    k:        BkeySC<'_>,
+    run:      &Run<'_>,
+) -> Result<(), BchError>
 {
     let fs = t.fs();
 
     if !fs.snapshots.exists(k.k.p.snapshot) &&
        check_snapshots::check_key_has_snapshot(t, Some(iter), k)? {
-        return t.commit_lazy(None, CommitFlags::NO_ENOSPC);
+        return t.commit_lazy(None, deletion_commit_opts());
     }
 
     let Some(dying) = snapshot_id_dying(run, k.k.p.snapshot) else {
         return Ok(());
     };
 
-    delete_dead_key(t, iter, k, dying.live_child)
+    // Pace the migration itself, not the scan that finds it: the scan
+    // generates no commits, and throttling it leaves the worker pinned at
+    // the rate limit for entire rounds in which almost nothing is dying.
+    snapshot_delete_ratelimit(fs, run);
+
+    delete_dead_key(t, iter, dst_iter, k, dying.live_child)
 }
 
 fn delete_dead_snapshot_keys_v1_btree(trans: &TransGuard<'_>, btree: Btree, run: &Run<'_>)
@@ -877,11 +1022,11 @@ fn delete_dead_snapshot_keys_v1_btree(trans: &TransGuard<'_>, btree: Btree, run:
 
     let mut iter = BtreeIter::new(trans, btree, POS_MIN,
                                   BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS);
-    iter.for_each_commit(trans, Some(&res), CommitFlags::NO_ENOSPC, |t, iter, k| {
+    iter.for_each_commit(trans, Some(&res), deletion_commit_opts(), |t, iter, k| {
         let _ = d.progress.update(t, iter);
 
         res.put();
-        process_key(t, iter, k, run)
+        process_key(t, iter, None, k, run)
     })
 }
 
@@ -900,6 +1045,183 @@ fn delete_dead_snapshot_keys_v1(trans: &TransGuard<'_>, run: &Run<'_>) -> Result
     delete_dead_snapshot_keys_v1_btree(trans, inodes, run)
 }
 
+/// Keys staged per transaction when migrating/dropping a dying snapshot's
+/// keys. The memory watermark below is the real throttle; this count only
+/// bounds journal entry size and lock fan-out if staged updates are tiny.
+const SNAPSHOT_DELETE_COMMIT_BATCH_MAX: usize = 1024;
+
+/// Caps on the updates queued in one deletion batch. The staging watermark
+/// only sees mem_top before commit, but the commit's triggers allocate from
+/// the same 64K bump allocator afterwards - extent deletion queues a
+/// backpointer and disk accounting update per key, plus write buffer entries.
+/// Cap the queued updates so commit-phase memory stays inside the allocator;
+/// metadata triggers are far lighter, so those batches stay larger.
+const SNAPSHOT_DELETE_EXTENTS_UPDATE_CAP: u32 = 128;
+const SNAPSHOT_DELETE_UPDATE_CAP: u32 = 256;
+
+/// Commit batching for migrating/dropping a dying snapshot's keys: the memory
+/// watermark is the real throttle - like TransAttempt::commit_lazy_if_full(),
+/// but the divisor is the snapshot_delete_mem_div module parameter (default
+/// /16), so the batch adapts to key size. Queued updates are capped as well:
+/// what the extent triggers will allocate at commit isn't visible in the
+/// staging watermark. The watermark itself backs off (halving) whenever the
+/// commit path overflows the allocator, since commit-phase memory - disk
+/// accounting arrays grow by powers of two - scales with the batch.
+fn delete_dead_snapshot_keys_batched(
+    trans: &TransGuard<'_>,
+    btree: Btree,
+    start: Bpos,
+    end:   Bpos,
+    res:   &DiskReservation<'_>,
+    run:   &Run<'_>,
+) -> Result<(), BchError> {
+    let fs = trans.fs();
+    let d = &fs.snapshots.delete;
+    let iter_flags = BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS;
+    let update_cap = if btree == Btree::extents {
+        SNAPSHOT_DELETE_EXTENTS_UPDATE_CAP
+    } else {
+        SNAPSHOT_DELETE_UPDATE_CAP
+    };
+
+    let mut iter = BtreeIter::new(trans, btree, start, iter_flags);
+
+    /*
+     * Reusable iterator for migration-target (dst) lookups. Consecutive dying
+     * keys usually map to nearby dst positions, so repositioning this is
+     * cheaper than allocating and root-traversing a fresh iterator per key:
+     * no allocator work, no bkey_cmp_packed/unpack down to the target slot,
+     * and the btree walk resumes where it left off. Staged updates hold path
+     * refs, and bch2_btree_path_make_mut() clones any path with ref > 1
+     * before repositioning, so this never mutates a path an update points at.
+     * delete_dead_key() repositions it.
+     */
+    let mut dst_iter = BtreeIter::new(trans, btree, POS_MIN,
+                                      BtreeIterFlags::ALL_SNAPSHOTS | BtreeIterFlags::INTENT);
+
+    /*
+     * Staging watermark, adaptive: the commit path's own memory (disk
+     * accounting arrays grow by powers of two, plus per-update trigger
+     * allocations) scales with the batch, so a batch that fit the staging
+     * watermark can still exhaust the bump allocator. The default divisor
+     * (snapshot_delete_mem_div, /16) leaves ~4x headroom for that (worst
+     * observed: 16K staged needed ~48K more at commit); halve on exhaustion
+     * and remember the watermark in @d so later ranges start at the learned
+     * value instead of re-failing each time.
+     */
+    let mut mem_watermark = d.key_mem_watermark.load(Ordering::Relaxed) as usize;
+    if mem_watermark == 0 {
+        mem_watermark = c::BTREE_TRANS_MEM_MAX as usize / snapshot_delete_mem_div.get().max(1) as usize;
+    }
+
+    let mut batch_start = start;
+    let mut nr = 0;
+    let mut rewind_to = None;
+
+    // One attempt across the keys of a batch; a new one after every commit,
+    // restart and allocator overflow - as the C loop's bch2_trans_begin()s.
+    let mut t = trans.begin_attempt();
+
+    loop {
+        if let Some(p) = rewind_to.take() {
+            iter.set_pos(p);
+        }
+
+        if nr == 0 {
+            batch_start = iter.pos();
+        }
+
+        let mut have_key = false;
+        let mut ret = Ok(());
+
+        match iter.peek_max_type_with(&t, end, iter_flags) {
+            Ok(Some((iter, k))) => {
+                // As C's k.k: an error key is not the end of the range
+                have_key = true;
+                if nr == 0 {
+                    batch_start = k.k.p;
+                }
+
+                ret = process_key(&t, iter, Some(&mut dst_iter), k, run);
+            }
+            Ok(None) => {}
+            Err(e) if is_restart(&e) => {
+                have_key = true;
+                ret = Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+
+        if ret.is_ok() && have_key {
+            t.verify_not_restarted();
+
+            nr += 1;
+            let raw = t.trans();
+            if nr < SNAPSHOT_DELETE_COMMIT_BATCH_MAX &&
+               (raw.nr_updates.get() as u32) < update_cap &&
+               raw.mem_with(|m| m.top_bytes()) < mem_watermark {
+                iter.advance();
+                continue;
+            }
+        }
+
+        /* Batch full, memory watermark hit, or end of range: commit. */
+        if ret.is_ok() && nr != 0 {
+            match t.commit(Some(res), deletion_commit_opts()) {
+                Ok(()) => {
+                    res.put();
+                    nr = 0;
+                    if !have_key {
+                        break;
+                    }
+                    t = trans.begin_attempt();
+                    continue;
+                }
+                Err(e) => ret = Err(e),
+            }
+        }
+
+        if !have_key && nr == 0 {
+            break;
+        }
+
+        let Err(e) = ret else { break };
+
+        if is_restart(&e) {
+            /*
+             * The staged batch was dropped by the restart: rewind to its
+             * first key and re-drive. Already-committed keys were removed at
+             * their source, so the re-driven range skips them.
+             */
+            t = trans.begin_attempt();
+            rewind_to = Some(batch_start);
+            nr = 0;
+            continue;
+        }
+
+        if e.matches(c::ENOMEM) {
+            /*
+             * ENOMEM_trans_kmalloc: the commit needed more memory than the
+             * staged batch suggested. Drop it, halve the watermark, and
+             * re-drive the same batch smaller; at the floor this degrades to
+             * per-key commits, which always fit. The learned watermark
+             * persists across ranges; clamp >= 1 so 0 stays reserved as
+             * "unset" (use the default).
+             */
+            mem_watermark /= 2;
+            d.key_mem_watermark.store(mem_watermark.max(1) as u32, Ordering::Relaxed);
+            t = trans.begin_attempt();
+            rewind_to = Some(batch_start);
+            nr = 0;
+            continue;
+        }
+
+        return Err(e);
+    }
+
+    Ok(())
+}
+
 fn delete_dead_snapshot_keys_range(
     trans: &TransGuard<'_>,
     res:   &DiskReservation<'_>,
@@ -908,12 +1230,7 @@ fn delete_dead_snapshot_keys_range(
     end:   Bpos,
     run:   &Run<'_>,
 ) -> Result<(), BchError> {
-    let flags = BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS;
-    let mut iter = BtreeIter::new(trans, btree, start, flags);
-    iter.for_each_max_commit(trans, end, flags, Some(res), CommitFlags::NO_ENOSPC, |t, iter, k| {
-        res.put();
-        process_key(t, iter, k, run)
-    })
+    delete_dead_snapshot_keys_batched(trans, btree, start, end, res, run)
 }
 
 fn delete_dead_snapshot_keys_v2(trans: &TransGuard<'_>, run: &Run<'_>) -> Result<(), BchError> {
@@ -926,12 +1243,11 @@ fn delete_dead_snapshot_keys_v2(trans: &TransGuard<'_>, run: &Run<'_>) -> Result
     let mut iter = BtreeIter::new(trans, Btree::inodes, POS_MIN,
                                   BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS);
 
-    // First, delete extents/dirents/xattrs and damage keys
+    // First, delete extents/dirents/xattrs
     //
     // If an extent/dirent/xattr is present in a given snapshot ID an inode
-    // must also be present in that same snapshot ID (and a damage key has an
-    // inode at its exact position - enforced by check_damage), so we can use
-    // this to greatly accelerate scanning:
+    // must also be present in that same snapshot ID, so we can use this to
+    // greatly accelerate scanning:
     loop {
         let p = lockrestart_do(trans, |t| {
             let p = iter.peek(t)?.map(|k| k.k.p);
@@ -949,14 +1265,25 @@ fn delete_dead_snapshot_keys_v2(trans: &TransGuard<'_>, run: &Run<'_>) -> Result
             delete_dead_snapshot_keys_range(trans, &res, Btree::extents, start, end, run)?;
             delete_dead_snapshot_keys_range(trans, &res, Btree::dirents, start, end, run)?;
             delete_dead_snapshot_keys_range(trans, &res, Btree::xattrs, start, end, run)?;
-            delete_dead_snapshot_keys_range(trans, &res, Btree::damage,
-                                            pos(0, p.offset), spos(0, p.offset, u32::MAX), run)?;
 
             iter.set_pos(pos(0, p.offset + 1));
         } else {
             iter.advance();
         }
     }
+
+    /*
+     * Damage keys can't be found through that index: a read error records
+     * damage at the snapshot the read was through, and a file inherited from
+     * an ancestor has no inode key at that exact position - check_damage (a
+     * fsck pass, so not on every mount) calls such a key an orphan, and the
+     * inode-indexed scan above never visits it. Walk the damage btree itself:
+     * only damaged inode versions have a key, so this is small even when the
+     * deletion is not, and it keeps these keys from tripping the accounting
+     * check below and forcing the v1 rescan.
+     */
+    delete_dead_snapshot_keys_batched(trans, Btree::damage, POS_MIN, crate::SPOS_MAX,
+                                      &res, run)?;
 
     // The scan above located keys through the inodes btree, so deleting
     // inode keys destroys the index it used: anything left in the other
@@ -1011,12 +1338,8 @@ fn delete_dead_snapshot_keys_v2(trans: &TransGuard<'_>, run: &Run<'_>) -> Result
 
     /* Then the inodes */
 
-    let mut iter = BtreeIter::new(trans, Btree::inodes, POS_MIN,
-                                  BtreeIterFlags::PREFETCH | BtreeIterFlags::ALL_SNAPSHOTS);
-    iter.for_each_commit(trans, Some(&res), CommitFlags::NO_ENOSPC, |t, iter, k| {
-        res.put();
-        process_key(t, iter, k, run)
-    })
+    delete_dead_snapshot_keys_batched(trans, Btree::inodes, POS_MIN, crate::SPOS_MAX,
+                                      &res, run)
 }
 
 // ── Choosing what to delete ──────────────────────────────────────────────
@@ -1314,8 +1637,9 @@ fn delete_dead_snapshots_locked(fs: &Fs) -> Result<(), BchError> {
 
     bch_verbose!(fs, "{data}");
 
-    if fs.request_incompat_feature(
-            MetadataVersion::snapshot_deletion_v2).is_ok() {
+    if snapshot_delete_v2.get() &&
+       fs.request_incompat_feature(
+           MetadataVersion::snapshot_deletion_v2).is_ok() {
         delete_dead_snapshot_keys_v2(&trans, &run)?;
     } else {
         delete_dead_snapshot_keys_v1(&trans, &run)?;
@@ -1352,6 +1676,28 @@ fn delete_dead_snapshots_locked(fs: &Fs) -> Result<(), BchError> {
     Ok(())
 }
 
+/// True if keys owned by @id are being dropped or migrated by snapshot
+/// deletion that's currently running. Data movers should skip such extents:
+/// moving doomed data wastes IO, and moving migrating keys races the deletion
+/// walker - surviving data can be defragmented after deletion completes.
+///
+/// The lists are published under the RwSem and cleared at exit, so reading
+/// them under it is safe; no deletion running means there's nothing to see.
+pub(crate) fn snapshot_is_deleted(fs: &Fs, id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
+
+    let d = &fs.snapshots.delete;
+    let nodes = d.nodes.read();
+    let Some(nodes) = nodes.as_ref() else {
+        return false;
+    };
+
+    nodes.delete_leaves.contains(&id) ||
+        nodes.delete_interior.iter().any(|i| i.id == id)
+}
+
 /// A refusal means "repair first, then retry", not failure: the check that
 /// refused has scheduled the passes that fix what it found, and deletion is
 /// rescheduled the next time a dying snapshot is seen (bch2_mark_snapshot,
@@ -1381,11 +1727,28 @@ pub fn delete_dead_snapshots_forced(fs: &Fs) -> Result<(), BchError> {
 
     passes::assert_run_lock_held(fs);
 
+    d.running.store(true, Ordering::Relaxed);
+
     d.progress.reset();
+
+    *d.key_rate.lock() = c::bch_ratelimit {
+        next: local_clock(),
+        rate: SNAPSHOT_DELETE_RATELIMIT_KEYS_PER_SEC,
+    };
 
     let ret = refused(delete_dead_snapshots_locked(fs));
 
     *d.nodes.write() = None;
+
+    // Cleared before the kick: the woken copygc thread must see the normal
+    // (non-storm) path.
+    d.running.store(false, Ordering::Relaxed);
+
+    // The pass ending is the state change that lifts deletion's claims on
+    // copygc: kick it once, so a thread that paced itself down for the
+    // duration re-evaluates now rather than on the allocator's next bucket
+    // free, which may be exactly what it was deferring waiting for.
+    fs.copygc_wakeup();
 
     passes::set_no_ratelimit(fs, RecoveryPass::check_snapshots);
 

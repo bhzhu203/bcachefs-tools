@@ -2197,6 +2197,16 @@ impl<'t> BtreeIter<'t> {
         self.peek_in(t, |iter, t, paths| iter.peek_max_type_in(t, paths, end, flags))
     }
 
+    /// peek_max_type(), and the iterator with the key, shared: for a caller
+    /// that both reads and updates through it, as the for_each loops do.
+    pub fn peek_max_type_with<'k>(&'k mut self, t: &'k TransAttempt<'_, 't>, end: Bpos,
+                                  flags: BtreeIterFlags)
+        -> Result<Option<(&'k BtreeIter<'t>, BkeySC<'k>)>, BchError>
+    {
+        self.peek_with(t, &mut t.trans().paths(),
+                       |iter, t, paths| iter.peek_max_type_in(t, paths, end, flags))
+    }
+
     /// Peek with @peek, under attempt @t: the key, and the iterator it
     /// borrows, shared - both from the one &mut borrow, so neither outlives
     /// it and nothing moves the iterator while they're in use.
