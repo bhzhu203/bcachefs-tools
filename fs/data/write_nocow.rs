@@ -37,7 +37,7 @@ fn extent_is_writeable(op: &Op, k: BkeySC<'_>) -> bool {
     let rcu = read_lock();
     let mut replicas = 0;
     for p in e.ptrs_decoded(fs) {
-        if crc_is_encoded(&p.p.crc) || p.p.has_ec {
+        if crc_is_encoded(&p.p.crc) || p.p.has_ec || p.ptr.unwritten() != 0 {
             return false;
         }
 

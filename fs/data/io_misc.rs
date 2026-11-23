@@ -47,8 +47,14 @@ pub fn extent_fallocate<'t>(t: &TransAttempt<'_, 't>, inum: c::subvol_inum, iter
                             sectors: u64, opts: &c::bch_inode_opts, i_sectors_delta: &mut i64,
                             write_point: c::write_point_specifier) -> Result<(), BchError> {
     let fs = t.fs();
-    let unwritten = opts.nocow != 0 &&
-        fs.version() >= MetadataVersion::unwritten_extents;
+    /*
+     * Unwritten extents on a nocow inode are converted after the write, in a
+     * btree update that can fail with ENOSPC - the data is written in place
+     * but the key still says unwritten, and reads come back zeroes. Reserve
+     * instead: the first write then goes through COW, which allocates and
+     * updates the key in one transaction.
+     */
+    let unwritten = false;
 
     // the slot, trimmed whatever @iter's flags
     let (mut sectors, nr_overwritable) = {
