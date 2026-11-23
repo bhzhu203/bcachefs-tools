@@ -813,6 +813,7 @@ fn run_pass(fs: &Fs, pass: Pass) -> Result<(), BchError> {
         log_start(fs, LogLevel::INFO, message!("{}...", pass.name()));
     }
 
+    let start_ns = ktime_get_ns();
     let start_time = ktime_get_real_seconds();
     let ret = RUN[pass as usize](fs);
 
@@ -845,6 +846,8 @@ fn run_pass(fs: &Fs, pass: Pass) -> Result<(), BchError> {
         }
         return ret;
     }
+
+    fs.times.get(c::TimeStat::recovery_pass as usize).update(start_ns);
 
     if !silent {
         log_cont(fs, message!(" done ({} seconds)", ktime_get_real_seconds() - start_time));

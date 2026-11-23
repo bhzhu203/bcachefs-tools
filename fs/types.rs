@@ -142,6 +142,8 @@ pub enum TimeStat {
     /// Blocked: discard worker waiting for journal flush to advance
     /// rewind_seq and release buckets
     blocked_discard_journal_flush,
+    /// Individual recovery pass execution time during mount
+    recovery_pass,
 }
 
 /* Number of nodes btree coalesce will try to coalesce at once */
