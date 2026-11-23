@@ -196,6 +196,15 @@ fn opt_hook_post_set(fs: &Fs, ca: Option<&Dev>, inum: u64, id: OptId, v: u64) {
         OptId::btree_cache_shrinker_seeks => {
             fs.btree.cache.set_shrinker_seeks(v as _);
         }
+        /*
+         * Read ahead is sized in recalc_capacity(): without one, the change
+         * sits in the superblock until something else triggers it.
+         */
+        OptId::dev_readahead => {
+            if fs.flags.get(c::FsFlag::rw) {
+                fs.state_lock_read().recalc_capacity();
+            }
+        }
         _ => {}
     }
 }
