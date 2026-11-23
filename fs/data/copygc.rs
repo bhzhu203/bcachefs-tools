@@ -76,7 +76,7 @@ use crate::util::backref::BackRef;
 use crate::util::backtrace::prt_task_backtrace;
 use crate::data_structures::cuckoo::{Cuckoo, Entry, Private, RegisterError, Registration};
 use crate::util::siphash::SipHash13Key;
-use crate::os::kernel::{cond_resched, WRITE};
+use crate::os::kernel::{cond_resched, nsecs_to_jiffies, NSEC_PER_SEC, WRITE};
 use crate::os::kthread::{Daemon, Kthread, KthreadSelf};
 use crate::util::late::Late;
 use crate::util::rcu::{read_lock, Detach};
@@ -278,9 +278,33 @@ pub(crate) fn dev_wait_amount(ca: &Dev, mark: &impl MarkHeld) -> (i64, bool) {
         return (wait, low_on_space);
     }
 
+    /*
+     * Half of the current free space - except while snapshot deletion is
+     * running: an invalidation storm from a large deletion can push
+     * fragmented space far past the normal allowance, and copygc charging
+     * into the middle of it competes for the same io. Widen the allowance
+     * to three quarters of free space while the deletion pass runs, so
+     * copygc defers until the storm passes; it converges to the reserved
+     * space as the device fills up either way.
+     *
+     * Starvation exempts the widening: free at or under the normal reserve
+     * means allocations are parked waiting on copygc to produce buckets, and
+     * the storm is exactly what is holding those buckets back. A device that
+     * far gone gets no grace period - copygc keeps moving data off it
+     * mid-storm, since deferring is what starved the allocator.
+     */
     let watermark = c::Watermark::stripe;
-    let fragmented_allowed = (ca.free_buckets_at(&usage, watermark).wrapping_add(ca.buckets_reserved(watermark))
-        .wrapping_mul(bucket_size).wrapping_add(leaving as u64) >> 1) as i64;
+    let free_allowed = ca.free_buckets_at(&usage, watermark).wrapping_mul(bucket_size);
+    let free_allowed = if fs.snapshots.delete.running.load(Relaxed) &&
+        !dev_alloc_starved(ca, &usage)
+    {
+        free_allowed.wrapping_mul(3) / 4
+    } else {
+        free_allowed / 2
+    };
+    let fragmented_allowed = (ca.buckets_reserved(watermark).wrapping_mul(bucket_size)
+        .wrapping_add(leaving as u64) >> 1)
+        .wrapping_add(free_allowed) as i64;
     let fragmented = usage_full.d.iter().enumerate()
         .filter(|&(i, _)| DataType(i as u32).is_movable())
         .fold(0u64, |f, (_, d)| f.wrapping_add(d.fragmented)) as i64;
@@ -300,6 +324,26 @@ pub(crate) fn dev_wait_amount(ca: &Dev, mark: &impl MarkHeld) -> (i64, bool) {
 /// coming.
 pub(crate) fn can_make_progress(ca: &Dev, mark: &impl MarkHeld) -> bool {
     ca.copygc_in_flight.load(Relaxed) != 0 || dev_wait_amount(ca, mark).0 <= 0
+}
+
+/// Allocation starvation: free space at or under the normal reserve level.
+/// This is the same criterion the allocator's blocked path uses to decide
+/// whether to keep waiting on copygc (free_buckets_at(normal) > 1): below it,
+/// threads are parked waiting for copygc to produce buckets, and copygc must
+/// not stop - not for the deletion grace period, not for the storm backoff -
+/// or the parked allocations deadlock against whatever copygc was deferring
+/// to.
+fn dev_alloc_starved(ca: &Dev, usage: &c::bch_dev_usage) -> bool {
+    ca.free_buckets_at(usage, c::Watermark::normal) <= 1
+}
+
+fn alloc_starved(fs: &Fs) -> bool {
+    for ca in fs.rw_devs_rcu(&read_lock()) {
+        if dev_alloc_starved(ca, &ca.usage_read_fast()) {
+            return true;
+        }
+    }
+    false
 }
 
 // ── Picking buckets ──────────────────────────────────────────────────────
@@ -738,6 +782,8 @@ fn thread(fs: &Fs, me: &KthreadSelf<'_>) -> Result<(), BchError> {
     let set = &set;
     let mut devs = KVVec::new();
     let mut kick = me.kicks();
+    let mut noop_backoff = 0u32;
+    let mut moved_last = 0u64;
 
     Kthread::set_freezable();
 
@@ -807,6 +853,57 @@ fn thread(fs: &Fs, me: &KthreadSelf<'_>) -> Result<(), BchError> {
         fs.copygc.run_count.set(fs.copygc.run_count.get().wrapping_add(1));
         fs.copygc.run_done.wake();
         ret = r;
+
+        /*
+         * While a snapshot deletion runs, its move predicate skips every
+         * extent owned by a dying snapshot, and the pass's own btree writes
+         * advance the io clock so fast that the normal no-op backoff below
+         * expires almost instantly. sectors_seen counts every backpointer
+         * resolved, so the seen-based did_work stays true through the
+         * storm while copygc moves nothing - field-observed as a sustained
+         * ~25-50% CPU spin reseanning and fighting the delete pass for
+         * btree node locks. Credit only sectors moved: drain in-flight
+         * moves before declaring a run unproductive, then back off on wall
+         * clock, doubling per consecutive unproductive run (1s up to 30s).
+         * A productive run goes again immediately, and normal pacing
+         * resumes once the pass is over.
+         *
+         * No progress always backs off, even when allocation starved: a
+         * tight loop cannot make progress when the pred is skipping every
+         * candidate (deleted snapshots), and spinning only steals CPU and
+         * transactions from the delete pass that is about to free those
+         * extents. Starvation caps the backoff at 1s instead: allocations
+         * are parked waiting on us and the allocator's kick barely comes -
+         * it kicks copygc only when a bucket is freed, which is exactly
+         * what is stuck - so stay responsive to new candidates and kicks
+         * instead of sleeping out the 30s maximum.
+         */
+        if fs.snapshots.delete.running.load(Relaxed) {
+            let moved_prev = moved_last;
+            let mut moved_now = cg.ctxt.stats().sectors_moved();
+
+            if moved_now == moved_prev {
+                cg.wait_done(true);
+                moved_now = cg.ctxt.stats().sectors_moved();
+            }
+            moved_last = moved_now;
+
+            if moved_now == moved_prev {
+                noop_backoff = if alloc_starved(fs) {
+                    1
+                } else {
+                    noop_backoff.wrapping_mul(2).clamp(1, 30)
+                };
+
+                let _ = sleep_until(Sleep::INTERRUPTIBLE.freezable()
+                                        .timeout(nsecs_to_jiffies(noop_backoff as u64 * NSEC_PER_SEC)),
+                    || (me.kicked_since(kick) || Kthread::should_stop()).then_some(()));
+            }
+            continue;
+        }
+
+        noop_backoff = 0;
+        moved_last = cg.ctxt.stats().sectors_moved();
 
         if wait == 0 && !did_work {
             let capacity = match fs.min_rw_member_capacity() {
